@@ -1,13 +1,19 @@
 import {
+  BUDGET_VERDICT_LABEL,
   MAX_HOLES,
   STATUS_LABEL,
   addReplacement,
   addTest,
   analyze,
   correctTest,
+  createBudgetSheet,
   createState,
+  inspectBudget,
+  wouldExceedBudget,
   type Analysis,
   type AnyRecord,
+  type BudgetInspection,
+  type BudgetSheet,
   type Contradiction,
   type MutationResult,
   type PadRef,
@@ -27,7 +33,30 @@ interface Ui {
   confirming: 'reset' | 'clear' | 'demo' | null;
   /** 登记下拉框当前选中的孔数（重渲染不丢失用户选择） */
   holeCountChoice: number;
+  /** 已开单锁定的返修预算单；只存在于当前页面，不持久化 */
+  budget: BudgetSheet | null;
+  /** 预算单开单表单的草稿（字符串，保留用户输入） */
+  budgetDraft: { prices: string[]; budget: string };
 }
+
+const emptyDraft = (holeCount: number): { prices: string[]; budget: string } => ({
+  prices: Array.from({ length: holeCount }, () => '0'),
+  budget: '',
+});
+
+/** 解析非负整数元输入，空串或非整数给出带字段名的提示 */
+function parseYuan(raw: string, label: string): number {
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) throw new Error(`${label}须为非负整数元`);
+  const n = Number(text);
+  if (!Number.isSafeInteger(n)) throw new Error(`${label}数值过大`);
+  return n;
+}
+
+const fmtYuan = (n: number): string => `¥${n}`;
+
+const holesWithPrices = (holes: number[], prices: number[]): string =>
+  holes.length === 0 ? '无' : holes.map((h) => `孔 ${h}（${fmtYuan(prices[h - 1])}）`).join('、');
 
 const fmtHoles = (holes: number[]): string => holes.join('、');
 const fmtPads = (pads: PadRef[]): string => pads.map((p) => `${p.hole}#${p.version}`).join('、');
@@ -56,6 +85,8 @@ export function createApp(root: HTMLElement): { getState: () => State } {
     message: null,
     confirming: null,
     holeCountChoice: initial.holeCount,
+    budget: null,
+    budgetDraft: emptyDraft(initial.holeCount),
   };
 
   function persist(): void {
@@ -63,8 +94,22 @@ export function createApp(root: HTMLElement): { getState: () => State } {
   }
 
   /** 所有改动统一走这里：成功则落库重渲染，矛盾则保留原状并展示证据 */
-  function dispatch(fn: () => MutationResult): void {
+  function dispatch(fn: () => MutationResult, opts?: { replaceHole?: number }): void {
     ui.confirming = null;
+    // 开单后每次换垫先核预算：已花费用 + 本次单价超过预算则退回登记
+    if (opts?.replaceHole !== undefined && ui.budget) {
+      const hole = opts.replaceHole;
+      if (wouldExceedBudget(ui.state, ui.budget, hole)) {
+        const { spent } = inspectBudget(ui.state, ui.budget);
+        ui.message =
+          `换垫未登记：已花费用 ${fmtYuan(spent)} + 孔 ${hole} 换垫 ${fmtYuan(ui.budget.prices[hole - 1])} ` +
+          `超过客户预算 ${fmtYuan(ui.budget.budget)}。换垫流水与已花费用均保持不变。`;
+        ui.conflict = null;
+        ui.editingId = null;
+        render();
+        return;
+      }
+    }
     try {
       const r = fn();
       if (r.ok) {
@@ -83,6 +128,12 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       ui.message = (e as Error).message;
     }
     render();
+  }
+
+  /** 预算单只在当前页使用：清空记录、重新登记或载入演示数据时结束 */
+  function endBudget(): void {
+    ui.budget = null;
+    ui.budgetDraft = emptyDraft(ui.state.holeCount);
   }
 
   function loadDemo(): void {
@@ -110,6 +161,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
     ui.message = '已载入演示数据：含报漏、报不漏、换垫，可继续试漏或更正。';
     ui.confirming = null;
     ui.holeCountChoice = s.holeCount;
+    endBudget();
     persist();
     render();
   }
@@ -205,6 +257,82 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       </section>`;
   }
 
+  function renderBudget(): string {
+    if (!ui.budget) {
+      const priceRows = Array.from({ length: ui.state.holeCount }, (_, i) => {
+        const h = i + 1;
+        const v = ui.budgetDraft.prices[i] ?? '0';
+        return `
+          <label class="price-cell">孔 ${h}
+            <input type="text" inputmode="numeric" class="price-input" data-hole="${h}" value="${v}" />
+          </label>`;
+      }).join('');
+      return `
+        <section class="panel budget" id="budget-panel">
+          <h2>返修预算单</h2>
+          <p class="hint">填写每孔换垫单价与客户预算（均为非负整数元），开单后锁定，切页或刷新即失效。</p>
+          <div class="price-grid">${priceRows}</div>
+          <div class="row budget-budget-row">
+            <label>客户预算（元）
+              <input type="text" inputmode="numeric" id="budget-amount" value="${ui.budgetDraft.budget}" />
+            </label>
+            <button type="button" id="open-budget-btn">开单并锁定</button>
+          </div>
+        </section>`;
+    }
+
+    const sheet = ui.budget;
+    const info: BudgetInspection = inspectBudget(ui.state, sheet);
+    const priceList = sheet.prices.map((p, i) => `孔 ${i + 1}：${fmtYuan(p)}`).join('｜');
+    const spentRows =
+      info.entries.length === 0
+        ? '<p class="empty">开单后尚无换垫费用。</p>'
+        : `<ul class="budget-entries">${info.entries
+            .map(
+              (e) =>
+                `<li>记录 #${e.recordId}：孔 ${e.hole} 换上第 ${e.version} 片垫 ← ${fmtYuan(e.price)}</li>`,
+            )
+            .join('')}</ul>`;
+    const pendingRows =
+      info.pending.length === 0
+        ? '<p class="empty">没有待换孔（在用垫均已证明不漏）。</p>'
+        : `<ul class="budget-pending">${info.pending
+            .map(
+              (p) =>
+                `<li>孔 ${p.hole}（第 ${p.version} 片垫，${STATUS_LABEL[p.status]}）← ${fmtYuan(p.price)}</li>`,
+            )
+            .join('')}</ul>`;
+
+    return `
+      <section class="panel budget" id="budget-panel">
+        <h2>返修预算单 <span class="locked-tag">已锁定</span></h2>
+        <p class="hint">单价与预算开单后不可修改；预算单只在当前页使用，清空记录、重新登记或载入演示数据即结束。</p>
+        <p class="budget-prices">每孔单价：${priceList}</p>
+        <p class="budget-amount-line">客户预算：<strong>${fmtYuan(sheet.budget)}</strong>
+          已花费用：<strong id="spent-total">${fmtYuan(info.spent)}</strong>
+          剩余：<strong>${fmtYuan(Math.max(0, sheet.budget - info.spent))}</strong></p>
+
+        <h3>已花费用（开单后换垫流水）</h3>
+        ${spentRows}
+
+        <h3>待换孔（在用且未证明不漏）</h3>
+        ${pendingRows}
+
+        <h3>历次试漏总额区间</h3>
+        <p class="budget-totals">最低总额 <strong id="min-total">${fmtYuan(info.minTotal)}</strong>
+          （已花 ${fmtYuan(info.spent)} + 解释历次报漏最少换垫 ${fmtYuan(info.minTotal - info.spent)}）
+          最高总额 <strong id="max-total">${fmtYuan(info.maxTotal)}</strong>
+          （已花 ${fmtYuan(info.spent)} + 全部待换 ${fmtYuan(info.maxTotal - info.spent)}）</p>
+        <div class="budget-groups">
+          <p>达到最低总额：${holesWithPrices(info.minHoles, sheet.prices)}</p>
+          <p>达到最高总额：${holesWithPrices(info.maxHoles, sheet.prices)}</p>
+        </div>
+        <p class="budget-verdict-line">预算结论：
+          <span class="verdict verdict-${info.verdict}" id="budget-verdict">${BUDGET_VERDICT_LABEL[info.verdict]}</span>
+        </p>
+      </section>`;
+  }
+
   function render(): void {
     const s = ui.state;
     const holeOptions = Array.from({ length: MAX_HOLES }, (_, i) => i + 1)
@@ -233,6 +361,8 @@ export function createApp(root: HTMLElement): { getState: () => State } {
           <button type="button" id="clear-btn">${clearLabel}</button>
         </div>
       </section>
+
+      ${renderBudget()}
 
       ${ui.message ? `<div class="message" id="message">${ui.message}</div>` : ''}
       ${ui.conflict ? renderConflict(ui.conflict) : ''}
@@ -264,7 +394,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
         ${s.records.length === 0 ? '<p class="empty">暂无记录。</p>' : `<ol class="records">${s.records.map(renderRecord).join('')}</ol>`}
       </section>
 
-      <footer>每条试漏只约束当时装着的垫；未换的垫状态不变，新换的垫状态未知。</footer>
+      <footer>每条试漏只约束当时装着的垫；未换的垫状态不变，新换的垫状态未知。开单后每次成功换垫按该孔单价记入已花费用，超预算的换垫会被退回。</footer>
     `;
 
     bind();
@@ -298,6 +428,8 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       ui.message = `已登记 ${count} 孔乐器。`;
       ui.confirming = null;
       ui.holeCountChoice = count;
+      endBudget();
+      ui.budgetDraft = emptyDraft(count);
       persist();
       render();
     });
@@ -316,6 +448,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       ui.message = '记录已清空。';
       ui.confirming = null;
       ui.holeCountChoice = ui.state.holeCount;
+      endBudget();
       persist();
       render();
     });
@@ -331,7 +464,33 @@ export function createApp(root: HTMLElement): { getState: () => State } {
     });
 
     root.querySelectorAll<HTMLButtonElement>('.replace-btn').forEach((btn) => {
-      btn.addEventListener('click', () => dispatch(() => addReplacement(ui.state, Number(btn.dataset.hole))));
+      const hole = Number(btn.dataset.hole);
+      btn.addEventListener('click', () => dispatch(() => addReplacement(ui.state, hole), { replaceHole: hole }));
+    });
+
+    root.querySelectorAll<HTMLInputElement>('.price-input').forEach((input) => {
+      input.addEventListener('input', () => {
+        ui.budgetDraft.prices[Number(input.dataset.hole) - 1] = input.value;
+      });
+    });
+
+    root.querySelector<HTMLInputElement>('#budget-amount')?.addEventListener('input', (e) => {
+      ui.budgetDraft.budget = (e.currentTarget as HTMLInputElement).value;
+    });
+
+    root.querySelector<HTMLButtonElement>('#open-budget-btn')?.addEventListener('click', () => {
+      try {
+        const prices = ui.budgetDraft.prices.map((raw, i) => parseYuan(raw, `孔 ${i + 1} 的换垫单价`));
+        const budget = parseYuan(ui.budgetDraft.budget, '客户预算');
+        ui.budget = createBudgetSheet(ui.state, prices, budget);
+        ui.message = null;
+        ui.conflict = null;
+        ui.confirming = null;
+      } catch (e) {
+        ui.message = (e as Error).message;
+        ui.conflict = null;
+      }
+      render();
     });
 
     root.querySelector<HTMLFormElement>('#test-form')!.addEventListener('submit', (e) => {

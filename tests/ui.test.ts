@@ -63,6 +63,22 @@ function recordTexts(root: HTMLElement): string[] {
   return Array.from(root.querySelectorAll<HTMLElement>('.records .rec')).map((li) => li.textContent!.trim());
 }
 
+function fillBudget(root: HTMLElement, prices: Record<number, number>, budget: number, defaultPrice = 0) {
+  root.querySelectorAll<HTMLInputElement>('.price-input').forEach((input) => {
+    const h = Number(input.dataset.hole);
+    input.value = String(prices[h] ?? defaultPrice);
+    input.dispatchEvent(new Event('input'));
+  });
+  const amount = root.querySelector<HTMLInputElement>('#budget-amount')!;
+  amount.value = String(budget);
+  amount.dispatchEvent(new Event('input'));
+  root.querySelector<HTMLButtonElement>('#open-budget-btn')!.click();
+}
+
+function text(root: HTMLElement, selector: string): string {
+  return root.querySelector<HTMLElement>(selector)!.textContent!.trim();
+}
+
 beforeEach(() => {
   localStorage.clear();
 });
@@ -150,6 +166,130 @@ describe('更正试漏操作（界面实测）', () => {
     expect(root.querySelector('#conflict-panel')).not.toBeNull();
     expect(recordTexts(root)).toHaveLength(1);
     expect(badgeOf(root, 4)).toBe('必不漏');
+  });
+});
+
+describe('返修预算单（界面实测）', () => {
+  /** 孔 1、2 必不漏；孔 3 必漏；孔 4–8 待查 */
+  function budgetSetup(holes: number) {
+    const root = setup();
+    registerInstrument(root, holes);
+    submitTest(root, [1, 2, 3], 'leak'); // #1
+    submitTest(root, [1], 'noleak'); // #2
+    submitTest(root, [2], 'noleak'); // #3
+    return root;
+  }
+
+  it('开单锁定单价与预算，显示已花、待换孔、最低/最高总额与结论', () => {
+    const root = budgetSetup(8);
+    // 孔 3 单价 100，其余孔 10；预算 150
+    fillBudget(root, { 3: 100 }, 150, 10);
+
+    expect(root.querySelector('.locked-tag')).not.toBeNull();
+    expect(root.querySelector('#open-budget-btn')).toBeNull(); // 已锁定，表单消失
+    expect(text(root, '.budget-amount-line')).toContain('客户预算：¥150');
+    expect(text(root, '#spent-total')).toBe('¥0');
+    // 必漏：孔3=100；待查：孔4–8 各 10，共 50
+    expect(text(root, '#min-total')).toBe('¥100');
+    expect(text(root, '#max-total')).toBe('¥150');
+    expect(text(root, '#budget-verdict')).toBe('预算够用');
+    // 各列一组能达到该金额的待换孔
+    expect(text(root, '.budget-groups')).toContain('达到最低总额：孔 3（¥100）');
+    expect(text(root, '.budget-groups')).toContain('达到最高总额：孔 3（¥100）、孔 4（¥10）、孔 5（¥10）、孔 6（¥10）、孔 7（¥10）、孔 8（¥10）');
+    expect(text(root, '.budget-pending')).toContain('孔 3（第 1 片垫，必漏）← ¥100');
+  });
+
+  it('登记换垫计入已花费用，超出预算的换垫被退回且流水不变', () => {
+    const root = budgetSetup(8);
+    fillBudget(root, { 3: 100 }, 150, 10);
+
+    // 先换孔 5（¥10）：成功，已花 10
+    clickReplace(root, 5);
+    expect(text(root, '#spent-total')).toBe('¥10');
+    expect(recordTexts(root).some((t) => t.includes('#4 换垫') && t.includes('孔 5'))).toBe(true);
+
+    // 换孔 3（¥100）：10 + 100 = 110 ≤ 150，成功
+    clickReplace(root, 3);
+    expect(text(root, '#spent-total')).toBe('¥110');
+
+    // 再换孔 3（同孔再换，再计 ¥100）：110 + 100 > 150 → 退回
+    const before = recordTexts(root);
+    clickReplace(root, 3);
+    expect(root.querySelector('#message')!.textContent).toContain('换垫未登记');
+    expect(root.querySelector('#message')!.textContent).toContain('超过客户预算 ¥150');
+    expect(recordTexts(root)).toEqual(before); // 换垫流水照旧
+    expect(text(root, '#spent-total')).toBe('¥110'); // 已花费用照旧
+    expect(padVersionOf(root, 3)).toBe('第 2 片垫'); // 在用垫未变
+  });
+
+  it('更正试漏生效后总额与结论随之更新', () => {
+    const root = budgetSetup(8);
+    fillBudget(root, { 3: 100 }, 150, 10);
+    expect(text(root, '#budget-verdict')).toBe('预算够用');
+
+    // 把 #3 的受测孔扩为 {2,4,5,6,7,8} 报不漏 → 孔4–8 变必不漏，只剩孔3
+    clickEdit(root, 3);
+    submitEdit(root, [2, 4, 5, 6, 7, 8], 'noleak');
+
+    expect(badgeOf(root, 4)).toBe('必不漏');
+    expect(text(root, '#min-total')).toBe('¥100');
+    expect(text(root, '#max-total')).toBe('¥100'); // 最高总额随之下降
+  });
+
+  it('更正使最低总额降到预算内 → 结论从必超支变为预算够用', () => {
+    const root = budgetSetup(8);
+    fillBudget(root, { 3: 100 }, 90, 10);
+    // 初始：最低 100 > 90 → 必超支
+    expect(text(root, '#budget-verdict')).toBe('必超支');
+
+    // 更正 #1 为报不漏（受测孔 {1,2,3}）：孔3 也变必不漏，无待换 → 总额 0
+    clickEdit(root, 1);
+    submitEdit(root, [1, 2, 3], 'noleak');
+    expect(text(root, '#min-total')).toBe('¥0');
+    expect(text(root, '#budget-verdict')).toBe('预算够用');
+  });
+
+  it('重新登记、清空记录、载入演示数据都会结束预算单', () => {
+    for (const action of ['clear', 'demo', 'register'] as const) {
+      const root = budgetSetup(8);
+      fillBudget(root, {}, 999);
+      expect(root.querySelector('.locked-tag')).not.toBeNull();
+
+      if (action === 'clear') {
+        root.querySelector<HTMLButtonElement>('#clear-btn')!.click();
+        root.querySelector<HTMLButtonElement>('#clear-btn')!.click(); // 二次确认
+      } else if (action === 'demo') {
+        root.querySelector<HTMLButtonElement>('#demo-btn')!.click();
+        root.querySelector<HTMLButtonElement>('#demo-btn')!.click();
+      } else {
+        registerInstrument(root, 8);
+        root.querySelector<HTMLButtonElement>('#register-btn')!.click();
+      }
+      expect(root.querySelector('.locked-tag')).toBeNull();
+      expect(root.querySelector('#open-budget-btn')).not.toBeNull();
+    }
+  });
+
+  it('刷新（重建应用）后预算单不再存在；单价/预算非整数或负数时拒绝开单', () => {
+    const root = budgetSetup(8);
+    fillBudget(root, {}, 100);
+    expect(root.querySelector('.locked-tag')).not.toBeNull();
+
+    // 刷新：清空 DOM 后重建应用（localStorage 里只有乐器记录）
+    const root2 = setup();
+    expect(root2.querySelector('.locked-tag')).toBeNull();
+    expect(recordTexts(root2)).toHaveLength(3);
+
+    // 非法输入
+    const input = root2.querySelector<HTMLInputElement>('.price-input[data-hole="1"]')!;
+    input.value = '-1';
+    input.dispatchEvent(new Event('input'));
+    root2.querySelector<HTMLButtonElement>('#open-budget-btn')!.click();
+    expect(root2.querySelector('#message')!.textContent).toContain('非负整数元');
+    expect(root2.querySelector('.locked-tag')).toBeNull();
+
+    fillBudget(root2, {}, 1.5);
+    expect(root2.querySelector('#message')!.textContent).toContain('客户预算须为非负整数元');
   });
 });
 
